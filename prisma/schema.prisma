@@ -1,0 +1,155 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ==========================================
+// Enums สำหรับควบคุมค่าคงที่ในระบบ
+// ==========================================
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum RoomStatus {
+  AVAILABLE   // พร้อมเปิดให้จอง
+  MAINTENANCE // ปิดปรับปรุง / ซ่อมบำรุงอุปกรณ์
+  INACTIVE    // ปิดใช้งานชั่วคราว
+}
+
+enum BookingStatus {
+  PENDING     // รออนุมัติ (เผื่อเปิดโหมดให้ Admin อนุมัติ)
+  CONFIRMED   // ยืนยันการจองแล้ว (พร้อมใช้งาน PIN)
+  ACTIVE      // มีการเช็กอินเข้าใช้งานห้องแล้ว
+  COMPLETED   // จบการใช้งานตามรอบเวลา
+  CANCELLED   // ยกเลิกการจอง
+}
+
+enum AccessMethod {
+  KEYPAD_PIN       // กดรหัสผ่าน 4x4 Keypad หน้าห้อง
+  WEB_REMOTE       // กดปลดล็อคผ่านหน้าเว็บ (MQTT)
+  ADMIN_OVERRIDE   // ผู้ดูแลระบบสั่งเปิดฉุกเฉิน
+  EMERGENCY_BUTTON // ปุ่ม Exit / ปลดล็อคฉุกเฉินจากด้านใน
+}
+
+enum AccessStatus {
+  GRANTED // อนุญาตให้เปิดประตู
+  DENIED  // ปฏิเสธการเข้า (รหัสผิด / นอกเวลา / บอร์ดไม่ถูกต้อง)
+}
+
+// ==========================================
+// 1. ตารางผู้ใช้งาน (รองรับระบบ Login & แยกสิทธิ์)
+// ==========================================
+
+model User {
+  id           String      @id @default(cuid())
+  email        String      @unique
+  passwordHash String
+  fullName     String
+  phone        String?
+  department   String?     // เช่น แผนก, ทีม, หรือคณะ/สาขา
+  role         Role        @default(USER)
+  isActive     Boolean     @default(true)
+
+  bookings     Booking[]
+  accessLogs   AccessLog[]
+
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+}
+
+// ==========================================
+// 2. ตารางห้องประชุมและอุปกรณ์ IoT (ESP32)
+// ==========================================
+
+model Room {
+  id               String      @id @default(cuid())
+  code             String      @unique // รหัสย่อสำหรับโชว์บนจอ OLED 0.96" เช่น "RM-A01"
+  name             String      // ชื่อห้อง เช่น "Meeting Room A"
+  floor            String?     // ชั้นหรือโซน เช่น "ชั้น 2 โซน Co-Working"
+  description      String?     // รายละเอียดเพิ่มเติมของห้อง
+  capacity         Int         @default(4)
+  amenities        String[]    @default([]) // สิ่งอำนวยความสะดวก เช่น ["Smart TV", "Whiteboard", "Wi-Fi 6"]
+  status           RoomStatus  @default(AVAILABLE)
+
+  // การตั้งค่าและสถานะของบอร์ด ESP32 ประจำห้อง
+  mqttTopic        String      @unique // เช่น "cowork/room-a/cmd"
+  deviceKey        String      @unique // Secret Key ยืนยันตัวตนของ ESP32 ห้องนั้น
+  isOnline         Boolean     @default(false) // สถานะออนไลน์ของบอร์ด
+  lastHeartbeat    DateTime?   // เวลาล่าสุดที่ ESP32 ส่งสัญญาณชีพเข้ามา
+  unlockDurationMs Int         @default(5000) // ระยะเวลาจ่ายไฟเปิดกลอน Solenoid (มิลลิวินาที)
+
+  bookings         Booking[]
+  accessLogs       AccessLog[]
+
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+}
+
+// ==========================================
+// 3. ตารางการจองห้องและรหัสผ่านเข้าห้อง
+// ==========================================
+
+model Booking {
+  id              String        @id @default(cuid())
+  bookingCode     String        @unique // รหัสอ้างอิงการจอง เช่น "BK-20261204-A1"
+  
+  userId          String?       // เชื่อมกับผู้ใช้งานที่ล็อกอิน (รองรับกรณี Admin จองให้ Guest ได้)
+  user            User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  userName        String        // ชื่อผู้จองสำหรับแสดงผลทันที
+  
+  purpose         String?       // หัวข้อการประชุม / วัตถุประสงค์การใช้ห้อง
+  attendees       Int           @default(1) // จำนวนผู้เข้าร่วมจริง
+
+  roomId          String
+  room            Room          @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  pinCode         String        // รหัส PIN 6 หลักสำหรับกดที่ Keypad
+  startTime       DateTime
+  endTime         DateTime
+  status          BookingStatus @default(CONFIRMED)
+  cancelledReason String?       // เหตุผลกรณีถูกยกเลิก
+  checkedInAt     DateTime?     // บันทึกเวลาครั้งแรกที่มีการปลดล็อคเข้าห้องจริง
+
+  accessLogs      AccessLog[]
+
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  @@index([roomId, startTime, endTime])
+  @@index([userId, status])
+  @@index([pinCode, status])
+}
+
+// ==========================================
+// 4. ตารางบันทึกประวัติการเข้า-ออก (Audit & Security Logs)
+// ==========================================
+
+model AccessLog {
+  id         String       @id @default(cuid())
+  
+  roomId     String
+  room       Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  bookingId  String?      // อ้างอิงว่าเปิดประตูภายใต้รอบจองไหน (ถ้ามี)
+  booking    Booking?     @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+
+  userId     String?      // ผู้ที่กดเปิดประตูผ่านหน้าเว็บหรือ Admin Override
+  user       User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  method     AccessMethod
+  status     AccessStatus
+  enteredPin String?      // เก็บรหัส PIN ที่ถูกกดเข้ามา (ช่วยตรวจสอบกรณีมีคนสุ่มรหัสผิด)
+  detail     String?      // รายละเอียดเพิ่มเติม เช่น "User: Sunny", "Wrong PIN"
+  ipAddress  String?      // เก็บ IP Address ของผู้สั่งงานหรือบอร์ด ESP32
+
+  timestamp  DateTime     @default(now())
+
+  @@index([roomId, timestamp])
+  @@index([status, timestamp])
+}
